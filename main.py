@@ -1,7 +1,6 @@
 import pandas as pd
-import sklearn
+from sklearn import pipeline
 
-gender_submission_df = pd.read_csv('./titanic/gender_submission.csv')
 test_df = pd.read_csv('./titanic/test.csv')
 train_df = pd.read_csv('./titanic/train.csv')
 
@@ -10,11 +9,28 @@ print(test_df.shape)
 print(test_df.info())
 """
 
-print(test_df.describe())
+print("Test info")
+print(test_df.info())
 
-print(test_df[test_df["Fare"].isnull()])
-
-print(test_df.head)
+print("Train info")
+print(train_df.info())
 
 # Age has null, Fare has null, Cabin has null
 
+"""print(train_df.groupby('Pclass')['Fare'].describe())
+print(train_df.groupby('Embarked')['Fare'].describe())
+
+sipsp_non_zero = train_df[train_df['SibSp'] != 0]
+
+print(train_df[["Parch", "SibSp","Age"]].corr())"""
+
+print(pd.crosstab(test_df['Pclass'], test_df['Ticket']))
+
+print(test_df['Ticket'])
+
+"""print(pd.crosstab(test_df['Pclass'],test_df['Embarked']))
+print(train_df.groupby('Embarked')['Fare'].mean())
+
+print(train_df[["Parch", "Age"]].corr())
+
+print(train_df["Parch"])"""
