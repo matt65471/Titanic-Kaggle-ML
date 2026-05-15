@@ -34,3 +34,26 @@ print(train_df.groupby('Embarked')['Fare'].mean())
 print(train_df[["Parch", "Age"]].corr())
 
 print(train_df["Parch"])"""
+
+
+pclass1_null_cabin = train_df[
+    (train_df["Pclass"] == 1) & 
+    (train_df["Cabin"].isnull())
+]
+
+print(len(pclass1_null_cabin)/((train_df["Pclass"] == 1).sum()))
+
+
+pclass1_null_cabin = train_df[
+    (train_df["Pclass"] == 2) & 
+    (train_df["Cabin"].isnull())
+]
+
+print(len(pclass1_null_cabin)/((train_df["Pclass"] == 2).sum()))
+
+pclass1_null_cabin = train_df[
+    (train_df["Pclass"] == 3) & 
+    (train_df["Cabin"].isnull())
+]
+
+print(len(pclass1_null_cabin)/((train_df["Pclass"] == 3).sum()))
