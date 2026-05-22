@@ -2,27 +2,18 @@ from sklearn.pipeline import Pipeline
 from sklearn.compose import ColumnTransformer # Allows you to apply different preprocesses to different columns
 from sklearn.impute import SimpleImputer # fills in missing null values
 from sklearn.preprocessing import StandardScaler, OneHotEncoder # Standard scaler standardizes numberic columns, OneHotEncoder for categorial
-from sklearn.linear_model import LogisticRegression # Classification model
 from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.ensemble import RandomForestClassifier
+import pandas as pd
+from sklearn.model_selection import cross_val_score
+from sklearn.svm import SVC
+
+
+train_df = pd.read_csv('./titanic/train.csv')
+test_df = pd.read_csv('./titanic/test.csv')
 
 # Most likely we can get rid of name, passengerId, and cabin. Cabin is heavily correlated to Pclass and there are no Pclass null values.
 # There are null values for Age, Fare, Cabin, and Embarked
-
-# These are what we completed so far: Cabin, Embarked, 
-
-# Categorial preprocess that uses most frequent to fill in Nans and OneHot to encode
-# This will be used for sex and maybe others.
-# Cabin, Embarked, Pclass
-cat_preprocess = Pipeline([
-    ("imputer", SimpleImputer(strategy="most_frequent")),
-    ("encoder", OneHotEncoder(handle_unknown="ignore"))
-])
-
-# Age, Fare
-num_preprocess = Pipeline([
-    ("imputer", SimpleImputer(strategy="median"))
-    ("encoder", StandardScaler())
-])
 
 # The key idea for Fare is that Pclass is heavily correlated to Fare. We still need to use standard scaler on this.
 class FareFeatureEngineer(BaseEstimator, TransformerMixin):
@@ -42,6 +33,7 @@ class FareFeatureEngineer(BaseEstimator, TransformerMixin):
 # Cabin will be 1 if one exists. If it is null, we will make it 1 if it is pclass = 1 else we make it 0
 class CabinFeatureEngineer(BaseEstimator, TransformerMixin):
     def fit(self, X, y = None):
+        self.is_fitted_ = True
         return self
     
     def transform(self, X):
@@ -49,6 +41,53 @@ class CabinFeatureEngineer(BaseEstimator, TransformerMixin):
 
         X["Cabin"] = X["Cabin"].notnull().astype(int)
 
-        X["Cabin"] = ((X["Cabin"] == 0) & (X["Pclass"] == 1)) | (X["Cabin"] == 1)
+        X["Cabin"] = (
+                        ((X["Cabin"] == 0) & (X["Pclass"] == 1)) |
+                        (X["Cabin"] == 1)
+                    ).astype(int)
 
         return X
+
+features = Pipeline ([
+    ("fare_feature", FareFeatureEngineer()),
+    ("cabin_feature", CabinFeatureEngineer())
+])
+
+# Use for age and fare to standarize
+numeric_pipeline = Pipeline([
+    ("imputer", SimpleImputer(strategy="median")),
+    ("scaler", StandardScaler())
+])
+
+# Use this for embarked and pclass
+cat_pipeline = Pipeline([
+    ("imputer", SimpleImputer(strategy="most_frequent")),
+    ("encoder", OneHotEncoder(handle_unknown="ignore"))
+])
+
+preprocessing = ColumnTransformer ([
+    ("num", numeric_pipeline, ["Age", "Fare", "SibSp", "Parch"]),
+    ("cat", cat_pipeline, ["Embarked", "Pclass", "Sex", "Cabin"])
+])
+
+full_pipeline = Pipeline([
+    ("features", features),
+    ("preprocessing", preprocessing),
+    ("model", RandomForestClassifier(random_state=42))
+])
+
+X_train = train_df.drop(columns=["PassengerId", "Survived", "Name", "Ticket"])
+y_train = train_df["Survived"]
+
+X_test = test_df.drop(columns=["PassengerId", "Name", "Ticket"])
+
+scores = cross_val_score(
+    full_pipeline,
+    X_train,
+    y_train,
+    cv=5,
+    scoring="accuracy"
+)
+
+print(scores)
+print(scores.mean())
