@@ -17,43 +17,23 @@ print(train_df.info())
 
 # Age has null, Fare has null, Cabin has null
 
-"""print(train_df.groupby('Pclass')['Fare'].describe())
-print(train_df.groupby('Embarked')['Fare'].describe())
+# Embarked and Fare have no correlation
 
-sipsp_non_zero = train_df[train_df['SibSp'] != 0]
+print(train_df.groupby('Embarked')['Survived'].describe())
 
-print(train_df[["Parch", "SibSp","Age"]].corr())"""
+# Add parentheses around each condition
+# This does the exact same thing
 
-print(pd.crosstab(test_df['Pclass'], test_df['Ticket']))
+print(train_df['Age'].isnull())
 
-print(test_df['Ticket'])
+edited = train_df.loc[train_df['Age'].isnull()]
 
-"""print(pd.crosstab(test_df['Pclass'],test_df['Embarked']))
-print(train_df.groupby('Embarked')['Fare'].mean())
+passenger_888 = train_df.loc[train_df['PassengerId'] == 6]
 
-print(train_df[["Parch", "Age"]].corr())
+print(edited)
 
-print(train_df["Parch"])"""
+num = train_df.groupby('Embarked')['Fare'].median()
+print(num)
 
-
-pclass1_null_cabin = train_df[
-    (train_df["Pclass"] == 1) & 
-    (train_df["Cabin"].isnull())
-]
-
-print(len(pclass1_null_cabin)/((train_df["Pclass"] == 1).sum()))
-
-
-pclass1_null_cabin = train_df[
-    (train_df["Pclass"] == 2) & 
-    (train_df["Cabin"].isnull())
-]
-
-print(len(pclass1_null_cabin)/((train_df["Pclass"] == 2).sum()))
-
-pclass1_null_cabin = train_df[
-    (train_df["Pclass"] == 3) & 
-    (train_df["Cabin"].isnull())
-]
-
-print(len(pclass1_null_cabin)/((train_df["Pclass"] == 3).sum()))
+num = train_df.groupby('Pclass')['Fare'].median()
+print(num)
