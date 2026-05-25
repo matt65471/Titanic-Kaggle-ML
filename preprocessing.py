@@ -3,9 +3,14 @@ from sklearn.compose import ColumnTransformer # Allows you to apply different pr
 from sklearn.impute import SimpleImputer # fills in missing null values
 from sklearn.preprocessing import StandardScaler, OneHotEncoder # Standard scaler standardizes numberic columns, OneHotEncoder for categorial
 from sklearn.base import BaseEstimator, TransformerMixin
-from sklearn.ensemble import RandomForestClassifier
 import pandas as pd
 from sklearn.model_selection import cross_val_score
+
+# Model imports
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier, HistGradientBoostingClassifier
+from sklearn.neighbors import KNeighborsClassifier
 from sklearn.svm import SVC
 
 
@@ -70,24 +75,46 @@ preprocessing = ColumnTransformer ([
     ("cat", cat_pipeline, ["Embarked", "Pclass", "Sex", "Cabin"])
 ])
 
-full_pipeline = Pipeline([
-    ("features", features),
-    ("preprocessing", preprocessing),
-    ("model", RandomForestClassifier(random_state=42))
-])
+models = {
+    "Logistic Regression": LogisticRegression(max_iter=1000),
+    "Decision Tree": DecisionTreeClassifier(random_state=42),
+    "Random Forest": RandomForestClassifier(random_state=42),
+    "Gradient Boosting": GradientBoostingClassifier(random_state=42),
+    "KNN": KNeighborsClassifier(),
+    "SVM": SVC()
+}
 
 X_train = train_df.drop(columns=["PassengerId", "Survived", "Name", "Ticket"])
 y_train = train_df["Survived"]
 
 X_test = test_df.drop(columns=["PassengerId", "Name", "Ticket"])
 
-scores = cross_val_score(
-    full_pipeline,
-    X_train,
-    y_train,
-    cv=5,
-    scoring="accuracy"
-)
+best_model = None
+best_prediction = -float('inf')
+best_model_prob = []
 
-print(scores)
-print(scores.mean())
+for name, model in models.items():
+    full_pipeline = Pipeline([
+        ("features", features),
+        ("preprocessing", preprocessing),
+        ("model", model)
+    ])
+
+    scores = cross_val_score(
+        full_pipeline,
+        X_train,
+        y_train,
+        cv=5,
+        scoring="accuracy"
+    )
+
+    mean = scores.mean()
+
+    if mean > best_prediction:
+        best_prediction = mean
+        best_model = model
+        best_model_prob = scores
+    elif mean == best_prediction:
+        print("TIE")
+
+print(f"Best model is {best_model} with prediction accuracy of {best_prediction} and specific probabilities of {best_model_prob}")
