@@ -4,7 +4,7 @@ from sklearn.impute import SimpleImputer # fills in missing null values
 from sklearn.preprocessing import StandardScaler, OneHotEncoder # Standard scaler standardizes numberic columns, OneHotEncoder for categorial
 from sklearn.base import BaseEstimator, TransformerMixin
 import pandas as pd
-from sklearn.model_selection import cross_val_score
+from sklearn.model_selection import cross_val_score, StratifiedKFold
 
 # Model imports
 from sklearn.linear_model import LogisticRegression
@@ -93,6 +93,12 @@ best_model = None
 best_prediction = -float('inf')
 best_model_prob = []
 
+cv = StratifiedKFold(
+    n_splits=5,
+    shuffle=True,
+    random_state=42
+)
+
 for name, model in models.items():
     full_pipeline = Pipeline([
         ("features", features),
@@ -104,7 +110,7 @@ for name, model in models.items():
         full_pipeline,
         X_train,
         y_train,
-        cv=5,
+        cv=cv,
         scoring="accuracy"
     )
 
@@ -118,3 +124,36 @@ for name, model in models.items():
         print("TIE")
 
 print(f"Best model is {best_model} with prediction accuracy of {best_prediction} and specific probabilities of {best_model_prob}")
+
+
+
+from sklearn.model_selection import train_test_split
+
+X = train_df.drop("Survived", axis=1)
+y = train_df["Survived"]
+
+X_train, X_val, y_train, y_val = train_test_split(
+    X,
+    y,
+    test_size=0.2,
+    stratify=y
+)
+
+full_pipeline = Pipeline([
+    ("features", features),
+    ("preprocessing", preprocessing),
+    ("model", best_model)
+])
+
+full_pipeline.fit(X_train, y_train)
+y_val_pred = full_pipeline.predict(X_val)
+
+errors = X_val.copy()
+errors["actual"] = y_val
+errors["predicted"] = y_val_pred
+errors["wrong"] = errors["actual"] != errors["predicted"]
+
+wrong_rows = errors[errors["wrong"]]
+print(wrong_rows.head())
+
+print(X_val['Cabin'].isnull().sum())
