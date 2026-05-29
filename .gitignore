@@ -1,2 +1,3 @@
 .venv/
 titanic/
+__pycache__
