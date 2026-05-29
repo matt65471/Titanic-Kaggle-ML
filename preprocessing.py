@@ -37,22 +37,34 @@ class FareFeatureEngineer(BaseEstimator, TransformerMixin):
 
         return X
     
-# Cabin will be 1 if one exists. If it is null, we will make it 1 if it is pclass = 1 else we make it 0
-class CabinFeatureEngineer(BaseEstimator, TransformerMixin):
+class DeckFeatureEngineer(BaseEstimator, TransformerMixin):
+    """Known deck letter when Cabin exists; Sex_Pclass profile when it does not."""
+
+    NO_CABIN_DECK = "_NoCabin_"
+    WITH_CABIN_PROFILE = "WithCabin"
+
     def fit(self, X, y=None):
+        self.is_fitted_ = True
         return self
 
     def transform(self, X):
         X = X.copy()
+        has_cabin = X["Cabin"].notna()
+        X["HasCabin"] = has_cabin.astype(int)
 
-        X["CabinKnown"] = X["Cabin"].notnull().astype(int)
+        X["Deck"] = X["Cabin"].str[0]
+        X.loc[~has_cabin, "Deck"] = self.NO_CABIN_DECK
 
+        profile = (
+            X["Sex"].astype(str) + "_P" + X["Pclass"].astype(int).astype(str)
+        )
+        X["NoCabinProfile"] = np.where(
+            has_cabin, self.WITH_CABIN_PROFILE, profile
+        )
         return X
 
-class TitleFeatureEngineer(BaseEstimator, TransformerMixin):
-    def __init__(self):
-        self.common_titles = ["Mr", "Miss", "Mrs", "Master"]
 
+class TitleFeatureEngineer(BaseEstimator, TransformerMixin):
     def fit(self, X, y=None):
         self.is_fitted_ = True
         return self
@@ -65,12 +77,8 @@ class TitleFeatureEngineer(BaseEstimator, TransformerMixin):
         X["Title"] = X["Title"].replace({
             "Mlle": "Miss",
             "Ms": "Miss",
-            "Mme": "Mrs"
+            "Mme": "Mrs",
         })
-
-        X["Title"] = X["Title"].apply(
-            lambda title: title if title in self.common_titles else "Rare"
-        )
 
         return X
 
@@ -130,16 +138,14 @@ class FamilyFeatureEngineer(BaseEstimator, TransformerMixin):
 
         # Total people traveling together, including the passenger
         X["FamilySize"] = X["SibSp"] + X["Parch"] + 1
-
-        # 1 if passenger is alone, 0 otherwise
-        X["IsAlone"] = (X["FamilySize"] == 1).astype(int)
+        X["FarePerPerson"] = X["Fare"] / X["FamilySize"]
 
         return X
 
 features = Pipeline([
     ("fare_feature", FareFeatureEngineer()),
-    ("cabin_feature", CabinFeatureEngineer()),
-    ("family_feature", FamilyFeatureEngineer())
+    ("deck_feature", DeckFeatureEngineer()),
+    ("family_feature", FamilyFeatureEngineer()),
 ])
 
 # Use for age and fare to standarize
@@ -155,36 +161,39 @@ cat_pipeline = Pipeline([
 ])
 
 preprocessing = ColumnTransformer([
-    ("num", numeric_pipeline, ["Fare", "SibSp", "Parch", "FamilySize", "IsAlone"]),
-    ("cat", cat_pipeline, ["Embarked", "Pclass", "Sex", "Cabin", "Title", "AgeGroup"]),
+    ("num", numeric_pipeline, ["Fare", "FarePerPerson", "FamilySize", "HasCabin"]),
+    ("cat", cat_pipeline, [
+        "Embarked", "Pclass", "Deck", "NoCabinProfile", "Title", "AgeGroup",
+    ]),
 ])
 
 models = {
     "Logistic Regression": LogisticRegression(max_iter=1000),
-    "Decision Tree": DecisionTreeClassifier(random_state=42),
-    "Random Forest": RandomForestClassifier(random_state=42),
-    "Gradient Boosting": GradientBoostingClassifier(random_state=42),
+    "Decision Tree": DecisionTreeClassifier(
+    max_depth=3,
+    min_samples_leaf=10,
+    random_state=42
+),
+    "Random Forest": RandomForestClassifier(
+    n_estimators=300,
+    max_depth=4,
+    min_samples_leaf=5,
+    min_samples_split=10,
+    random_state=42
+),
+    "Gradient Boosting": GradientBoostingClassifier(
+    n_estimators=100,
+    learning_rate=0.03,
+    max_depth=2,
+    min_samples_leaf=5,
+    random_state=42
+),
     "KNN": KNeighborsClassifier(),
     "SVM": SVC()
 }
 
-X_cv = train_df.drop(columns=["PassengerId", "Survived", "Ticket"])
-y_cv = train_df["Survived"]
-
-X_test = test_df.drop(columns=["PassengerId", "Ticket"])
-
-best_model = None
-best_prediction = -float('inf')
-best_model_prob = []
-
-cv = StratifiedKFold(
-    n_splits=5,
-    shuffle=True,
-    random_state=42
-)
-
-for name, model in models.items():
-    full_pipeline = Pipeline([
+def make_full_pipeline(model):
+    return Pipeline([
         ("features", features),
         ("title_feature", TitleFeatureEngineer()),
         ("age_feature", age_pipeline),
@@ -192,68 +201,121 @@ for name, model in models.items():
         ("model", model),
     ])
 
-    scores = cross_val_score(
-        full_pipeline,
-        X_cv,
-        y_cv,
-        cv=cv,
-        scoring="accuracy"
-    )
 
-    mean = scores.mean()
-
-    if mean > best_prediction:
-        best_prediction = mean
-        best_model = model
-        best_model_prob = scores
-    elif mean == best_prediction:
-        print("TIE")
-
-print(f"Best model is {best_model} with prediction accuracy of {best_prediction} and specific probabilities of {best_model_prob}")
-
-X_all = train_df.drop(columns=["Survived"])
-y_all = train_df["Survived"]
-
-X_tr, X_val, y_tr, y_val = train_test_split(
-    X_all,
-    y_all,
-    test_size=0.2,
-    stratify=y_all,
+DEFAULT_MODEL = GradientBoostingClassifier(
+    n_estimators=100,
+    learning_rate=0.03,
+    max_depth=2,
+    min_samples_leaf=5,
     random_state=42,
 )
 
-full_pipeline = Pipeline([
-    ("features", features),
-    ("title_feature", TitleFeatureEngineer()),
-    ("age_feature", age_pipeline),
-    ("preprocessing", preprocessing),
-    ("model", best_model),
-])
 
-full_pipeline.fit(X_tr, y_tr)
-y_val_pred = full_pipeline.predict(X_val)
+X_cv = train_df.drop(columns=["PassengerId", "Survived", "Ticket"])
+y_cv = train_df["Survived"]
 
-errors = X_val.copy()
-errors["actual"] = y_val
-errors["predicted"] = y_val_pred
-errors["wrong"] = errors["actual"] != errors["predicted"]
+X_test = test_df.drop(columns=["PassengerId", "Ticket"])
 
-wrong_rows = errors[errors["wrong"]]
-print(wrong_rows.head())
+best_model = None
+best_prediction = -float("inf")
+best_model_prob = []
 
-false_positives = errors[
-    (errors["actual"] == 0) & (errors["predicted"] == 1)
-]
 
-false_negatives = errors[
-    (errors["actual"] == 1) & (errors["predicted"] == 0)
-]
+def select_best_model():
+    global best_model, best_prediction, best_model_prob
 
-print(false_positives.head(10))
-print(false_negatives.head(10))
+    best_model = None
+    best_prediction = -float("inf")
+    best_model_prob = []
 
-# Key errors currently are false negatives for males in first calsses (predicting they die when they survive)
-# and for females in general for third class since is unsure.
-# This means that it does good with generalization but does bad with exceptions. May need to add more classifications for 
-# gender and family.
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+
+    for name, model in models.items():
+        scores = cross_val_score(
+            make_full_pipeline(model),
+            X_cv,
+            y_cv,
+            cv=cv,
+            scoring="accuracy",
+        )
+        mean = scores.mean()
+        if mean > best_prediction:
+            best_prediction = mean
+            best_model = model
+            best_model_prob = scores
+        elif mean == best_prediction:
+            print("TIE")
+
+    print(
+        f"Best model is {best_model} with prediction accuracy of "
+        f"{best_prediction} and specific probabilities of {best_model_prob}"
+    )
+    return best_model
+
+
+def run_validation_analysis():
+    X_all = train_df.drop(columns=["Survived"])
+    y_all = train_df["Survived"]
+
+    X_tr, X_val, y_tr, y_val = train_test_split(
+        X_all,
+        y_all,
+        test_size=0.2,
+        stratify=y_all,
+        random_state=42,
+    )
+
+    full_pipeline = make_full_pipeline(best_model)
+    full_pipeline.fit(X_tr, y_tr)
+    y_val_pred = full_pipeline.predict(X_val)
+
+    errors = X_val.copy()
+    errors["actual"] = y_val
+    errors["predicted"] = y_val_pred
+    errors["wrong"] = errors["actual"] != errors["predicted"]
+
+    print(errors[errors["wrong"]].head())
+
+    false_positives = errors[
+        (errors["actual"] == 0) & (errors["predicted"] == 1)
+    ]
+    false_negatives = errors[
+        (errors["actual"] == 1) & (errors["predicted"] == 0)
+    ]
+
+    print("False positives")
+    print(false_positives.head(10))
+    print("False negatives")
+    print(false_negatives.head(10))
+
+    no_cabin = errors["Cabin"].isna()
+    fp_no_cabin = false_positives[false_positives["Cabin"].isna()]
+    print(
+        f"\nMissing-cabin false positives: {len(fp_no_cabin)} / {no_cabin.sum()} "
+        f"no-cabin rows in validation"
+    )
+    if len(fp_no_cabin) > 0:
+        print(fp_no_cabin.groupby(["Pclass", "Sex"]).size())
+
+
+def write_submission(model=None, output_path="./titanic/submission.csv"):
+    model = model if model is not None else best_model
+    pipeline = make_full_pipeline(model)
+    X_train_full = train_df.drop(columns=["PassengerId", "Survived", "Ticket"])
+    y_train_full = train_df["Survived"]
+    pipeline.fit(X_train_full, y_train_full)
+    test_predictions = pipeline.predict(X_test)
+    submission = pd.DataFrame({
+        "PassengerId": test_df["PassengerId"],
+        "Survived": test_predictions.astype(int),
+    })
+    submission.to_csv(output_path, index=False)
+    print(f"\nWrote {len(submission)} predictions to {output_path}")
+    return submission
+
+
+if __name__ == "__main__":
+    select_best_model()
+    run_validation_analysis()
+    write_submission()
 

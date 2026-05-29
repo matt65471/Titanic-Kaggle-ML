@@ -1,2 +1,4 @@
 kagglehub
 scikit-learn
+pytest
+pandas
