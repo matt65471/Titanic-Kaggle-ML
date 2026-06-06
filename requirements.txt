@@ -2,3 +2,4 @@ kagglehub
 scikit-learn
 pytest
 pandas
+matplotlib

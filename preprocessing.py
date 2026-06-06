@@ -3,24 +3,25 @@ from sklearn.compose import ColumnTransformer # Allows you to apply different pr
 from sklearn.impute import SimpleImputer # fills in missing null values
 from sklearn.preprocessing import StandardScaler, OneHotEncoder # Standard scaler standardizes numberic columns, OneHotEncoder for categorial
 from sklearn.base import BaseEstimator, TransformerMixin
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import cross_val_score, StratifiedKFold
+from sklearn.model_selection import cross_val_score, StratifiedKFold, GridSearchCV
 from sklearn.model_selection import train_test_split
+from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay, classification_report
+import matplotlib.pyplot as plt
 
 # Model imports
 from sklearn.linear_model import LogisticRegression
 from sklearn.tree import DecisionTreeClassifier
-from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier, HistGradientBoostingClassifier
+from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier, HistGradientBoostingClassifier, VotingClassifier
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.svm import SVC
 
 
 train_df = pd.read_csv('./titanic/train.csv')
 test_df = pd.read_csv('./titanic/test.csv')
-
-# Most likely we can get rid of name, passengerId, and cabin. Cabin is heavily correlated to Pclass and there are no Pclass null values.
-# There are null values for Age, Fare, Cabin, and Embarked
 
 # The key idea for Fare is that Pclass is heavily correlated to Fare. We still need to use standard scaler on this.
 class FareFeatureEngineer(BaseEstimator, TransformerMixin):
@@ -38,7 +39,11 @@ class FareFeatureEngineer(BaseEstimator, TransformerMixin):
         return X
     
 class DeckFeatureEngineer(BaseEstimator, TransformerMixin):
-    """Known deck letter when Cabin exists; Sex_Pclass profile when it does not."""
+    """Known deck letter when Cabin exists; Pclass-only profile when it does not.
+
+    Sex is intentionally NOT used here so gender signal lives only in Sex/Title,
+    avoiding duplicate gender features that over-confidently split male/female.
+    """
 
     NO_CABIN_DECK = "_NoCabin_"
     WITH_CABIN_PROFILE = "WithCabin"
@@ -55,12 +60,43 @@ class DeckFeatureEngineer(BaseEstimator, TransformerMixin):
         X["Deck"] = X["Cabin"].str[0]
         X.loc[~has_cabin, "Deck"] = self.NO_CABIN_DECK
 
-        profile = (
-            X["Sex"].astype(str) + "_P" + X["Pclass"].astype(int).astype(str)
+        X["NoCabinProfile"] = self.WITH_CABIN_PROFILE
+        X.loc[~has_cabin, "NoCabinProfile"] = (
+            "Missing_" + X.loc[~has_cabin, "Pclass"].astype(int).astype(str)
         )
-        X["NoCabinProfile"] = np.where(
-            has_cabin, self.WITH_CABIN_PROFILE, profile
-        )
+        return X
+
+
+class TicketFeatureEngineer(BaseEstimator, TransformerMixin):
+    """Group size from shared Ticket numbers (proxy for travelling together).
+
+    Uses a stable count lookup so a family is counted consistently no matter how
+    train/validation folds are split. If ``reference_counts`` is provided (e.g.
+    counts over train+test features, which contain no labels), it is used as the
+    lookup; otherwise counts are learned from the data seen at fit time.
+    Tickets not in the lookup fall back to a group size of 1.
+    """
+
+    def __init__(self, reference_counts=None):
+        self.reference_counts = reference_counts
+
+    def fit(self, X, y=None):
+        if self.reference_counts is not None:
+            self.ticket_counts_ = self.reference_counts
+        elif "Ticket" in X.columns:
+            self.ticket_counts_ = X["Ticket"].value_counts()
+        else:
+            self.ticket_counts_ = None
+        self.is_fitted_ = True
+        return self
+
+    def transform(self, X):
+        X = X.copy()
+        if "Ticket" in X.columns and self.ticket_counts_ is not None:
+            counts = X["Ticket"].map(self.ticket_counts_)
+            X["TicketGroupSize"] = counts.fillna(1).astype(int)
+        else:
+            X["TicketGroupSize"] = 1
         return X
 
 
@@ -102,10 +138,14 @@ class AgeGroupImputer(BaseEstimator, TransformerMixin):
 
 
 class AgeGroupBinner(BaseEstimator, TransformerMixin):
-    """Bin Age into Child, Teen, Young adult, Adult, and Senior."""
+    """Add an IsChild flag from (already-imputed) numeric Age.
 
-    AGE_BINS = [-0.001, 12, 18, 33, 60, np.inf]
-    AGE_LABELS = ["Child", "Teen", "Young adult", "Adult", "Senior"]
+    Numeric Age is kept as-is for the model; AgeGroup bins were dropped because
+    they duplicated the age signal and hurt CV. IsChild keeps a sharp
+    "children first" signal independent of Sex/Title.
+    """
+
+    CHILD_AGE = 14
 
     def fit(self, X, y=None):
         self.is_fitted_ = True
@@ -113,13 +153,7 @@ class AgeGroupBinner(BaseEstimator, TransformerMixin):
 
     def transform(self, X):
         X = X.copy()
-        X["AgeGroup"] = pd.cut(
-            X["Age"],
-            bins=self.AGE_BINS,
-            labels=self.AGE_LABELS,
-            right=True,
-            include_lowest=True,
-        )
+        X["IsChild"] = (X["Age"] < self.CHILD_AGE).astype(int)
         return X
 
 
@@ -140,12 +174,87 @@ class FamilyFeatureEngineer(BaseEstimator, TransformerMixin):
         X["FamilySize"] = X["SibSp"] + X["Parch"] + 1
         X["FarePerPerson"] = X["Fare"] / X["FamilySize"]
 
+        # Sex x Pclass interaction (e.g. "female_3", "male_1") so the model can
+        # bend the blunt male/female rule by class instead of applying it globally.
+        X["SexPclass"] = X["Sex"].astype(str) + "_" + X["Pclass"].astype(int).astype(str)
+
         return X
+
+
+class FamilySurvivalFeatureEngineer(BaseEstimator, TransformerMixin):
+    """Leave-one-out family survival rate (leakage-safe).
+
+    Families (grouped by Surname + Ticket) tended to share a fate, so the survival
+    rate of a passenger's *other* family members is a strong predictor. The label
+    y is used only at fit time:
+
+    - Training rows exclude themselves from their group's rate (leave-one-out,
+      detected by index), so a row never sees its own label.
+    - Validation/test rows (indices not seen at fit) use the full training-group
+      rate; relatives present in training contribute their known outcomes.
+    - Passengers with no known family member fall back to the global base rate.
+
+    Outputs: FamilySurvival (rate in [0, 1]) and HasFamilyInfo (1 if any known
+    relative existed, else 0).
+    """
+
+    @staticmethod
+    def _group_key(X):
+        surname = X["Name"].astype(str).str.split(",").str[0].str.strip()
+        ticket = X["Ticket"].astype(str).str.strip()
+        return surname + "__" + ticket
+
+    def fit(self, X, y=None):
+        keys = self._group_key(X)
+        yy = pd.Series(np.asarray(y), index=X.index)
+        grouped = pd.DataFrame({"key": keys.values, "y": yy.values}).groupby("key")["y"]
+        self.group_sum_ = grouped.sum()
+        self.group_count_ = grouped.count()
+        self.y_ = yy
+        self.train_keys_ = pd.Series(keys.values, index=X.index)
+        self.global_mean_ = float(yy.mean())
+        self.is_fitted_ = True
+        return self
+
+    def transform(self, X):
+        X = X.copy()
+        keys = self._group_key(X)
+
+        rates = np.empty(len(X), dtype=float)
+        has_info = np.zeros(len(X), dtype=int)
+
+        for pos, (idx, key) in enumerate(zip(X.index, keys.values)):
+            if key in self.group_sum_.index:
+                s = float(self.group_sum_.loc[key])
+                c = int(self.group_count_.loc[key])
+                # Leave-one-out only for rows present in the fitted training data.
+                if idx in self.y_.index and self.train_keys_.get(idx) == key:
+                    s -= float(self.y_.loc[idx])
+                    c -= 1
+                if c > 0:
+                    rates[pos] = s / c
+                    has_info[pos] = 1
+                else:
+                    rates[pos] = self.global_mean_
+            else:
+                rates[pos] = self.global_mean_
+
+        X["FamilySurvival"] = rates
+        X["HasFamilyInfo"] = has_info
+        return X
+
+# Ticket counts over train + test FEATURES (no labels used -> no target leakage),
+# so a shared ticket maps to the same group size in every CV fold and at predict time.
+COMBINED_TICKET_COUNTS = pd.concat(
+    [train_df["Ticket"], test_df["Ticket"]], ignore_index=True
+).value_counts()
 
 features = Pipeline([
     ("fare_feature", FareFeatureEngineer()),
     ("deck_feature", DeckFeatureEngineer()),
     ("family_feature", FamilyFeatureEngineer()),
+    ("ticket_feature", TicketFeatureEngineer(reference_counts=COMBINED_TICKET_COUNTS)),
+    ("family_survival", FamilySurvivalFeatureEngineer()),
 ])
 
 # Use for age and fare to standarize
@@ -161,9 +270,9 @@ cat_pipeline = Pipeline([
 ])
 
 preprocessing = ColumnTransformer([
-    ("num", numeric_pipeline, ["Fare", "FarePerPerson", "FamilySize", "HasCabin"]),
+    ("num", numeric_pipeline, ["Fare", "FarePerPerson", "FamilySize", "TicketGroupSize", "HasCabin", "Age", "IsChild", "FamilySurvival", "HasFamilyInfo"]),
     ("cat", cat_pipeline, [
-        "Embarked", "Pclass", "Deck", "NoCabinProfile", "Title", "AgeGroup",
+        "Embarked", "Pclass", "Deck", "NoCabinProfile", "Title", "Sex", "SexPclass"
     ]),
 ])
 
@@ -176,7 +285,7 @@ models = {
 ),
     "Random Forest": RandomForestClassifier(
     n_estimators=300,
-    max_depth=4,
+    max_depth=3,
     min_samples_leaf=5,
     min_samples_split=10,
     random_state=42
@@ -184,13 +293,29 @@ models = {
     "Gradient Boosting": GradientBoostingClassifier(
     n_estimators=100,
     learning_rate=0.03,
-    max_depth=2,
+    max_depth=3,
     min_samples_leaf=5,
     random_state=42
 ),
     "KNN": KNeighborsClassifier(),
-    "SVM": SVC()
+    "SVM": SVC(),
 }
+
+# Soft-voting ensemble of the three strongest, most-diverse models. SVM needs
+# probability=True so soft voting can average predicted probabilities. The shared
+# feature pipeline is applied once (the ensemble only replaces the final estimator).
+ENSEMBLE_MODEL = VotingClassifier(
+    estimators=[
+        ("lr", LogisticRegression(max_iter=1000)),
+        ("svm", SVC(probability=True, random_state=42)),
+        ("gb", GradientBoostingClassifier(
+            n_estimators=100, learning_rate=0.03, max_depth=3,
+            min_samples_leaf=5, random_state=42,
+        )),
+    ],
+    voting="soft",
+)
+models["Voting Ensemble"] = ENSEMBLE_MODEL
 
 def make_full_pipeline(model):
     return Pipeline([
@@ -202,19 +327,84 @@ def make_full_pipeline(model):
     ])
 
 
-DEFAULT_MODEL = GradientBoostingClassifier(
-    n_estimators=100,
-    learning_rate=0.03,
-    max_depth=2,
-    min_samples_leaf=5,
-    random_state=42,
-)
+DEFAULT_MODEL = LogisticRegression(max_iter=1000)
 
 
-X_cv = train_df.drop(columns=["PassengerId", "Survived", "Ticket"])
+# Hyperparameter grids for GridSearchCV. Keys are prefixed with "model__" because
+# the estimator is the step named "model" inside the full pipeline.
+PARAM_GRIDS = {
+    "Logistic Regression": {
+        "estimator": LogisticRegression(max_iter=5000),
+        "param_grid": {
+            # penalty defaults to l2; setting it explicitly is deprecated in
+            # sklearn >=1.8, so we tune C / solver / class_weight instead.
+            "model__C": [0.01, 0.1, 0.5, 1.0, 2.0, 5.0],
+            "model__solver": ["lbfgs", "liblinear"],
+            "model__class_weight": [None, "balanced"],
+        },
+    },
+    "Random Forest": {
+        "estimator": RandomForestClassifier(random_state=42),
+        "param_grid": {
+            "model__n_estimators": [200, 400],
+            "model__max_depth": [3, 5, 7, None],
+            "model__min_samples_leaf": [1, 5, 10],
+            "model__min_samples_split": [2, 10],
+        },
+    },
+    "Gradient Boosting": {
+        "estimator": GradientBoostingClassifier(random_state=42),
+        "param_grid": {
+            "model__n_estimators": [100, 200, 400],
+            "model__learning_rate": [0.01, 0.03, 0.1],
+            "model__max_depth": [2, 3],
+            "model__min_samples_leaf": [1, 5, 10],
+        },
+    },
+}
+
+
+def tune_hyperparameters(model_name="Logistic Regression", verbose=True):
+    """Run GridSearchCV over the full pipeline for one model in PARAM_GRIDS.
+
+    Returns the fitted GridSearchCV. Use ``.best_estimator_`` as a model-ready
+    pipeline or read ``.best_params_`` to update the model definitions above.
+    """
+    if model_name not in PARAM_GRIDS:
+        raise ValueError(
+            f"No grid for {model_name!r}. Options: {list(PARAM_GRIDS)}"
+        )
+
+    spec = PARAM_GRIDS[model_name]
+    pipeline = make_full_pipeline(spec["estimator"])
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+
+    search = GridSearchCV(
+        pipeline,
+        param_grid=spec["param_grid"],
+        cv=cv,
+        scoring="accuracy",
+        n_jobs=-1,
+        refit=True,
+    )
+    search.fit(X_cv, y_cv)
+
+    if verbose:
+        print(f"\nGridSearchCV for {model_name}")
+        print(f"  Best CV accuracy: {search.best_score_:.4f}")
+        print("  Best params:")
+        for param, value in search.best_params_.items():
+            print(f"    {param} = {value}")
+
+    return search
+
+
+# Keep Ticket so TicketFeatureEngineer can compute group size; ColumnTransformer
+# ignores columns not listed in its transformers, so Ticket itself is never fed to the model.
+X_cv = train_df.drop(columns=["PassengerId", "Survived"])
 y_cv = train_df["Survived"]
 
-X_test = test_df.drop(columns=["PassengerId", "Ticket"])
+X_test = test_df.drop(columns=["PassengerId"])
 
 best_model = None
 best_prediction = -float("inf")
@@ -253,6 +443,148 @@ def select_best_model():
     return best_model
 
 
+def save_confusion_matrix(
+    y_true,
+    y_pred,
+    output_path="./titanic/confusion_matrix.png",
+):
+    cm = confusion_matrix(y_true, y_pred)
+    tn, fp, fn, tp = cm.ravel()
+
+    print("\nConfusion matrix (rows=actual, cols=predicted):")
+    print("                    Pred died   Pred survived")
+    print(f"  Actual died         {tn:6d}        {fp:6d}")
+    print(f"  Actual survived     {fn:6d}        {tp:6d}")
+    print("\nClassification report:")
+    print(classification_report(y_true, y_pred, target_names=["Died", "Survived"]))
+
+    fig, ax = plt.subplots(figsize=(6, 5))
+    disp = ConfusionMatrixDisplay(
+        confusion_matrix=cm,
+        display_labels=["Died (0)", "Survived (1)"],
+    )
+    disp.plot(ax=ax, cmap="Blues", colorbar=False)
+    ax.set_title("Validation confusion matrix")
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=150)
+    plt.close(fig)
+    print(f"Saved confusion matrix plot to {output_path}")
+
+
+def _cabin_missing_label(series: pd.Series) -> pd.Series:
+    return series.isna().map({True: "Cabin NaN", False: "Cabin present"})
+
+
+def print_error_analysis(errors: pd.DataFrame, output_dir: str = "./titanic"):
+    """
+    Summarize false positives and false negatives, grouped by whether Cabin is NaN.
+    """
+    errors = errors.copy()
+    errors["cabin_status"] = _cabin_missing_label(errors["Cabin"])
+
+    false_positives = errors[
+        (errors["actual"] == 0) & (errors["predicted"] == 1)
+    ]
+    false_negatives = errors[
+        (errors["actual"] == 1) & (errors["predicted"] == 0)
+    ]
+
+    def counts_by_cabin(df: pd.DataFrame, label: str) -> pd.Series:
+        if len(df) == 0:
+            return pd.Series(dtype=int)
+        return df.groupby("cabin_status", observed=True).size()
+
+    fp_counts = counts_by_cabin(false_positives, "FP")
+    fn_counts = counts_by_cabin(false_negatives, "FN")
+
+    print("\n" + "=" * 60)
+    print("ERROR ANALYSIS (validation set)")
+    print("=" * 60)
+    print(
+        f"\nTotal errors: {(errors['wrong']).sum()} / {len(errors)} "
+        f"({errors['wrong'].mean():.1%})"
+    )
+    print(f"False positives (predicted survived, died): {len(false_positives)}")
+    print(f"False negatives (predicted died, survived): {len(false_negatives)}")
+
+    print("\n--- False positives by Cabin ---")
+    if len(fp_counts) == 0:
+        print("  (none)")
+    else:
+        for status, count in fp_counts.items():
+            pct = 100 * count / len(false_positives)
+            print(f"  {status}: {count} ({pct:.1f}% of FP)")
+        print(fp_counts.to_string(header=["count"]))
+
+    print("\n--- False negatives by Cabin ---")
+    if len(fn_counts) == 0:
+        print("  (none)")
+    else:
+        for status, count in fn_counts.items():
+            pct = 100 * count / len(false_negatives)
+            print(f"  {status}: {count} ({pct:.1f}% of FN)")
+        print(fn_counts.to_string(header=["count"]))
+
+    print("\n--- Combined: error type x cabin status ---")
+    error_rows = pd.concat(
+        [
+            false_positives.assign(error_type="False positive"),
+            false_negatives.assign(error_type="False negative"),
+        ]
+    )
+    if len(error_rows) > 0:
+        combined = (
+            error_rows.groupby(["error_type", "cabin_status"], observed=True)
+            .size()
+            .unstack(fill_value=0)
+        )
+        print(combined.to_string())
+        print("\nRow totals:")
+        print(combined.sum(axis=1).to_string())
+
+    print("\n--- False positives: Cabin NaN, by Pclass & Sex ---")
+    fp_nan = false_positives[false_positives["Cabin"].isna()]
+    if len(fp_nan) == 0:
+        print("  (none)")
+    else:
+        print(fp_nan.groupby(["Pclass", "Sex"], observed=True).size().to_string())
+
+    print("\n--- False negatives: Cabin NaN, by Pclass & Sex ---")
+    fn_nan = false_negatives[false_negatives["Cabin"].isna()]
+    if len(fn_nan) == 0:
+        print("  (none)")
+    else:
+        print(fn_nan.groupby(["Pclass", "Sex"], observed=True).size().to_string())
+
+    display_cols = [
+        "PassengerId", "Pclass", "Sex", "Age", "Fare", "Cabin",
+        "Embarked", "actual", "predicted", "cabin_status",
+    ]
+    display_cols = [c for c in display_cols if c in errors.columns]
+
+    print("\n--- False positive rows (all) ---")
+    print(false_positives[display_cols].to_string(index=False))
+
+    print("\n--- False negative rows (all) ---")
+    print(false_negatives[display_cols].to_string(index=False))
+
+    count = false_negatives[(false_negatives["Sex"] == "male") & (false_negatives["Pclass"] == 2)].shape[0]
+    print("Count is ", count)
+
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    false_positives[display_cols].to_csv(out / "false_positives.csv", index=False)
+    false_negatives[display_cols].to_csv(out / "false_negatives.csv", index=False)
+    combined_summary = (
+        error_rows.groupby(["error_type", "cabin_status"], observed=True)
+        .size()
+        .reset_index(name="count")
+    )
+    combined_summary.to_csv(out / "error_counts_by_cabin.csv", index=False)
+    print(f"\nSaved error tables to {out}/")
+    print("  false_positives.csv, false_negatives.csv, error_counts_by_cabin.csv")
+
+
 def run_validation_analysis():
     X_all = train_df.drop(columns=["Survived"])
     y_all = train_df["Survived"]
@@ -269,39 +601,28 @@ def run_validation_analysis():
     full_pipeline.fit(X_tr, y_tr)
     y_val_pred = full_pipeline.predict(X_val)
 
+    print("Custom stats")
+    predicted = X_val.copy()
+    predicted["predicted"] = y_val_pred
+
+    print("Predicted survival rate by Pclass:")
+    print(predicted.groupby("Pclass")["predicted"].mean().to_string())
+
+    save_confusion_matrix(y_val, y_val_pred)
+
     errors = X_val.copy()
-    errors["actual"] = y_val
+    errors["actual"] = y_val.values
     errors["predicted"] = y_val_pred
     errors["wrong"] = errors["actual"] != errors["predicted"]
 
-    print(errors[errors["wrong"]].head())
-
-    false_positives = errors[
-        (errors["actual"] == 0) & (errors["predicted"] == 1)
-    ]
-    false_negatives = errors[
-        (errors["actual"] == 1) & (errors["predicted"] == 0)
-    ]
-
-    print("False positives")
-    print(false_positives.head(10))
-    print("False negatives")
-    print(false_negatives.head(10))
-
-    no_cabin = errors["Cabin"].isna()
-    fp_no_cabin = false_positives[false_positives["Cabin"].isna()]
-    print(
-        f"\nMissing-cabin false positives: {len(fp_no_cabin)} / {no_cabin.sum()} "
-        f"no-cabin rows in validation"
-    )
-    if len(fp_no_cabin) > 0:
-        print(fp_no_cabin.groupby(["Pclass", "Sex"]).size())
+    print_error_analysis(errors)
 
 
 def write_submission(model=None, output_path="./titanic/submission.csv"):
     model = model if model is not None else best_model
+    print(f"Submission being made with {model}")
     pipeline = make_full_pipeline(model)
-    X_train_full = train_df.drop(columns=["PassengerId", "Survived", "Ticket"])
+    X_train_full = train_df.drop(columns=["PassengerId", "Survived"])
     y_train_full = train_df["Survived"]
     pipeline.fit(X_train_full, y_train_full)
     test_predictions = pipeline.predict(X_test)
@@ -315,7 +636,11 @@ def write_submission(model=None, output_path="./titanic/submission.csv"):
 
 
 if __name__ == "__main__":
+    # Tune certain model
+    #search = tune_hyperparameters("Logistic Regression")
+
     select_best_model()
-    run_validation_analysis()
-    write_submission()
+    #run_validation_analysis()
+    # Submit with the soft-voting ensemble (LR + SVM + GBC).
+    write_submission(model=ENSEMBLE_MODEL)
 
