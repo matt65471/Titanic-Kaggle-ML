@@ -75,12 +75,6 @@ python preprocessing.py        # tune, evaluate, and write titanic/submission.cs
 
 Place the Kaggle data in `titanic/train.csv` and `titanic/test.csv`.
 
-## Tests
-
-```bash
-pytest tests/
-```
-
 `tests/test_male_pclass1_deaths.py` guards against the model over-predicting death
 for first-class men relative to the training base rate.
 
