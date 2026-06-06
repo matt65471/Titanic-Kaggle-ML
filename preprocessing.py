@@ -243,6 +243,97 @@ class FamilySurvivalFeatureEngineer(BaseEstimator, TransformerMixin):
         X["HasFamilyInfo"] = has_info
         return X
 
+
+class WomanChildGroupFeatureEngineer(BaseEstimator, TransformerMixin):
+    """Leave-one-out Woman-Child-Group (WCG) survival rate (leakage-safe).
+
+    Families largely lived or died together, and the fate of a group is best
+    summarized by its *women and children* (men's survival was mostly individual).
+    For each passenger we compute the survival rate of the OTHER women/children in
+    their group, so even a man inherits "did the women & children in my family
+    survive?" -- a strong, decisive signal versus the averaged FamilySurvival.
+
+    Woman/child = Sex == 'female' OR Title == 'Master' (boys), extracted from Name
+    so it does not depend on imputed Age. y is used only at fit time; training rows
+    leave themselves out (by index). Groups with no known women/children fall back
+    to the global base rate.
+
+    ``group_by`` controls the grouping key: "surname_ticket", "surname", or
+    "surname_fare".
+
+    Outputs: WCGSurvival (rate in [0, 1]) and WCGKnown (1 if any known woman/child).
+    """
+
+    def __init__(self, group_by="surname_ticket"):
+        self.group_by = group_by
+
+    def _group_key(self, X):
+        surname = X["Name"].astype(str).str.split(",").str[0].str.strip()
+        if self.group_by == "surname":
+            return surname
+        if self.group_by == "surname_fare":
+            fare = X["Fare"].astype(str).str.strip()
+            return surname + "__" + fare
+        ticket = X["Ticket"].astype(str).str.strip()
+        return surname + "__" + ticket
+
+    @staticmethod
+    def _is_woman_or_child(X):
+        title = X["Name"].astype(str).str.extract(r",\s*([^\.]+)\.", expand=False).str.strip()
+        return (X["Sex"].astype(str) == "female") | (title == "Master")
+
+    def fit(self, X, y=None):
+        keys = self._group_key(X)
+        wc = self._is_woman_or_child(X)
+        yy = pd.Series(np.asarray(y), index=X.index)
+
+        # Group survival computed over women + children only.
+        df = pd.DataFrame(
+            {"key": keys.values, "y": yy.values, "wc": wc.values}
+        )
+        wc_rows = df[df["wc"]]
+        grouped = wc_rows.groupby("key")["y"]
+        self.group_sum_ = grouped.sum()
+        self.group_count_ = grouped.count()
+
+        self.y_ = yy
+        self.train_keys_ = pd.Series(keys.values, index=X.index)
+        self.train_wc_ = pd.Series(wc.values, index=X.index)
+        self.global_mean_ = float(yy.mean())
+        self.is_fitted_ = True
+        return self
+
+    def transform(self, X):
+        X = X.copy()
+        keys = self._group_key(X)
+
+        rates = np.empty(len(X), dtype=float)
+        known = np.zeros(len(X), dtype=int)
+
+        for pos, (idx, key) in enumerate(zip(X.index, keys.values)):
+            if key in self.group_sum_.index:
+                s = float(self.group_sum_.loc[key])
+                c = int(self.group_count_.loc[key])
+                # Leave-one-out: a training woman/child must not count herself.
+                if (
+                    idx in self.y_.index
+                    and self.train_keys_.get(idx) == key
+                    and bool(self.train_wc_.get(idx))
+                ):
+                    s -= float(self.y_.loc[idx])
+                    c -= 1
+                if c > 0:
+                    rates[pos] = s / c
+                    known[pos] = 1
+                else:
+                    rates[pos] = self.global_mean_
+            else:
+                rates[pos] = self.global_mean_
+
+        X["WCGSurvival"] = rates
+        X["WCGKnown"] = known
+        return X
+
 # Ticket counts over train + test FEATURES (no labels used -> no target leakage),
 # so a shared ticket maps to the same group size in every CV fold and at predict time.
 COMBINED_TICKET_COUNTS = pd.concat(
@@ -254,7 +345,7 @@ features = Pipeline([
     ("deck_feature", DeckFeatureEngineer()),
     ("family_feature", FamilyFeatureEngineer()),
     ("ticket_feature", TicketFeatureEngineer(reference_counts=COMBINED_TICKET_COUNTS)),
-    ("family_survival", FamilySurvivalFeatureEngineer()),
+    ("wcg_survival", WomanChildGroupFeatureEngineer(group_by="surname_ticket")),
 ])
 
 # Use for age and fare to standarize
@@ -270,7 +361,7 @@ cat_pipeline = Pipeline([
 ])
 
 preprocessing = ColumnTransformer([
-    ("num", numeric_pipeline, ["Fare", "FarePerPerson", "FamilySize", "TicketGroupSize", "HasCabin", "Age", "IsChild", "FamilySurvival", "HasFamilyInfo"]),
+    ("num", numeric_pipeline, ["Fare", "FarePerPerson", "FamilySize", "TicketGroupSize", "HasCabin", "Age", "IsChild", "WCGSurvival", "WCGKnown"]),
     ("cat", cat_pipeline, [
         "Embarked", "Pclass", "Deck", "NoCabinProfile", "Title", "Sex", "SexPclass"
     ]),
@@ -307,10 +398,9 @@ models = {
 ENSEMBLE_MODEL = VotingClassifier(
     estimators=[
         ("lr", LogisticRegression(max_iter=1000)),
-        ("svm", SVC(probability=True, random_state=42)),
-        ("gb", GradientBoostingClassifier(
-            n_estimators=100, learning_rate=0.03, max_depth=3,
-            min_samples_leaf=5, random_state=42,
+        ("rf", RandomForestClassifier(
+            n_estimators=300, max_depth=3, min_samples_leaf=5,
+            min_samples_split=10, random_state=42,
         )),
     ],
     voting="soft",
@@ -397,6 +487,30 @@ def tune_hyperparameters(model_name="Logistic Regression", verbose=True):
             print(f"    {param} = {value}")
 
     return search
+
+
+def build_tuned_ensemble(verbose=True):
+    """Tune Logistic Regression and Random Forest, then build a soft-voting
+    ensemble using their best estimators alongside SVM and Gradient Boosting.
+
+    Returns a VotingClassifier ready to drop into make_full_pipeline / write_submission.
+    """
+    lr_search = tune_hyperparameters("Logistic Regression", verbose=verbose)
+    rf_search = tune_hyperparameters("Random Forest", verbose=verbose)
+
+    tuned_lr = lr_search.best_estimator_.named_steps["model"]
+    tuned_rf = rf_search.best_estimator_.named_steps["model"]
+
+    ensemble = VotingClassifier(
+        estimators=[
+            ("lr", tuned_lr),
+            ("rf", tuned_rf),
+        ],
+        voting="soft",
+    )
+    if verbose:
+        print("\nBuilt tuned soft-voting ensemble (LR + RF).")
+    return ensemble
 
 
 # Keep Ticket so TicketFeatureEngineer can compute group size; ColumnTransformer
@@ -620,10 +734,16 @@ def run_validation_analysis():
 
 def write_submission(model=None, output_path="./titanic/submission.csv"):
     model = model if model is not None else best_model
-    print(f"Submission being made with {model}")
     pipeline = make_full_pipeline(model)
     X_train_full = train_df.drop(columns=["PassengerId", "Survived"])
     y_train_full = train_df["Survived"]
+
+    # Cross-validate the exact model being submitted so we have a CV estimate
+    # for the submission itself (not just the per-model comparison).
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    scores = cross_val_score(pipeline, X_train_full, y_train_full, cv=cv, scoring="accuracy")
+    print(f"Submission model CV accuracy: {scores.mean():.4f} +/- {scores.std():.4f}")
+
     pipeline.fit(X_train_full, y_train_full)
     test_predictions = pipeline.predict(X_test)
     submission = pd.DataFrame({
@@ -636,11 +756,8 @@ def write_submission(model=None, output_path="./titanic/submission.csv"):
 
 
 if __name__ == "__main__":
-    # Tune certain model
-    #search = tune_hyperparameters("Logistic Regression")
-
-    select_best_model()
+    # Tune LR and RF, then build the soft-voting ensemble from their best params.
+    tuned_ensemble = build_tuned_ensemble()
     #run_validation_analysis()
-    # Submit with the soft-voting ensemble (LR + SVM + GBC).
-    write_submission(model=ENSEMBLE_MODEL)
+    write_submission(model=tuned_ensemble)
 
