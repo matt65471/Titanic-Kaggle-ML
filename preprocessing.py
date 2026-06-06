@@ -345,7 +345,7 @@ features = Pipeline([
     ("deck_feature", DeckFeatureEngineer()),
     ("family_feature", FamilyFeatureEngineer()),
     ("ticket_feature", TicketFeatureEngineer(reference_counts=COMBINED_TICKET_COUNTS)),
-    ("wcg_survival", WomanChildGroupFeatureEngineer(group_by="surname_ticket")),
+    ("family_survival", FamilySurvivalFeatureEngineer()),
 ])
 
 # Use for age and fare to standarize
@@ -361,7 +361,7 @@ cat_pipeline = Pipeline([
 ])
 
 preprocessing = ColumnTransformer([
-    ("num", numeric_pipeline, ["Fare", "FarePerPerson", "FamilySize", "TicketGroupSize", "HasCabin", "Age", "IsChild", "WCGSurvival", "WCGKnown"]),
+    ("num", numeric_pipeline, ["Fare", "FarePerPerson", "FamilySize", "TicketGroupSize", "HasCabin", "Age", "IsChild", "FamilySurvival", "HasFamilyInfo"]),
     ("cat", cat_pipeline, [
         "Embarked", "Pclass", "Deck", "NoCabinProfile", "Title", "Sex", "SexPclass"
     ]),
